@@ -1,4 +1,5 @@
 from apps.core.services.alerts import resolve_alerts
+from apps.core.signals import audit_queryset_delete
 from django.apps import apps
 from django.db import transaction
 from django.utils import timezone
@@ -28,10 +29,18 @@ def cleanup_scheduled_events(cycle):
     except LookupError:
         pass
     else:
-        FeedingEvent.objects.filter(
+        events = FeedingEvent.objects.filter(
             cycle=cycle,
             status=FeedingEvent.Status.SCHEDULED,
-        ).delete()
+        )
+        audit_queryset_delete(
+            events,
+            description=(
+                f"Se eliminaron {{count}} eventos de alimentación programados "
+                f"al finalizar el ciclo «{cycle.name}»."
+            ),
+            source_id=cycle.pk,
+        )
 
     try:
         # A2: TreatmentEvent está en apps.health (no en events).
@@ -39,10 +48,18 @@ def cleanup_scheduled_events(cycle):
     except LookupError:
         pass
     else:
-        TreatmentEvent.objects.filter(
+        events = TreatmentEvent.objects.filter(
             cycle=cycle,
             status=TreatmentEvent.Status.SCHEDULED,
-        ).delete()
+        )
+        audit_queryset_delete(
+            events,
+            description=(
+                f"Se eliminaron {{count}} eventos de tratamiento programados "
+                f"al finalizar el ciclo «{cycle.name}»."
+            ),
+            source_id=cycle.pk,
+        )
 
 
 def _update_ponds_to_cleaning(cycle):

@@ -12,7 +12,10 @@ def sale_created_alert(sender, instance, created, **kwargs):
     if not created:
         return
 
-    user_name = instance.created_by.get_full_name() or instance.created_by.username
+    creator = instance.created_by
+    user_name = " ".join(
+        part for part in (creator.name, creator.lastname) if part
+    ).strip() or creator.email
 
     message = (
         f"Venta #{instance.invoice_number} registrada por {user_name}. "

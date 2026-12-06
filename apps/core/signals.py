@@ -1,5 +1,6 @@
 import ipaddress
 import json
+from contextvars import ContextVar
 
 from django.apps import apps
 from django.core.serializers.json import DjangoJSONEncoder
@@ -11,6 +12,8 @@ from apps.farms.modules import MODULES
 
 from .middleware import get_current_request
 from .models import AuditLog
+
+_bulk_delete_audit = ContextVar("bulk_delete_audit", default=False)
 
 
 FIELD_LABELS = {
@@ -496,6 +499,51 @@ def audit_queryset_update(queryset, **kwargs):
     return updated
 
 
+def audit_queryset_delete(queryset, *, description, source_id=None):
+    """Delete a queryset efficiently and retain a summarized audit entry."""
+    using = queryset.db
+    model = queryset.model
+    farm_field = next(
+        (
+            field
+            for field in model._meta.concrete_fields
+            if field.is_relation and field.remote_field.model is Farm
+        ),
+        None,
+    )
+    farm_ids = set()
+    if farm_field is not None:
+        farm_ids = set(
+            queryset.values_list(farm_field.attname, flat=True).distinct()
+        )
+    else:
+        for instance in queryset.only("pk").iterator():
+            farm_ids.update(_farm_ids(instance, using))
+
+    token = _bulk_delete_audit.set(True)
+    try:
+        deleted_count, _ = queryset.delete()
+    finally:
+        _bulk_delete_audit.reset(token)
+    if deleted_count and farm_ids:
+        actor, ip = _actor_and_ip()
+        AuditLog.objects.using(using).bulk_create(
+            [
+                AuditLog(
+                    user=actor,
+                    farm_id=farm_id,
+                    description=description.format(count=deleted_count),
+                    type_source=model.__name__,
+                    source_id=source_id,
+                    ip=ip,
+                    old_values={"deleted_count": deleted_count},
+                )
+                for farm_id in farm_ids
+            ]
+        )
+    return deleted_count
+
+
 def register_audit_signals():
     source_types = {value for value, _label in AuditLog.TypeSource.choices}
     for model in apps.get_models():
@@ -549,11 +597,15 @@ def _audit_post_save(sender, instance, created, using, raw=False, **kwargs):
 
 
 def _audit_pre_delete(sender, instance, using, **kwargs):
+    if _bulk_delete_audit.get():
+        return
     instance._audit_old_values = _snapshot(instance)
     instance._audit_old_farm_ids = _farm_ids(instance, using)
 
 
 def _audit_post_delete(sender, instance, using, **kwargs):
+    if _bulk_delete_audit.get():
+        return
     _record_change(
         instance,
         using,

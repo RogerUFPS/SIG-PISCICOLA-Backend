@@ -4,7 +4,7 @@ from django.test import TestCase
 from rest_framework.test import APIClient
 
 from apps.accounts.models import Role, User
-from apps.core.models import Alert, Unit
+from apps.core.models import Alert, AuditLog, Unit
 from apps.core.utils import ensure_overdue_events_alerts
 from apps.cycle.models import Cycle, CyclePondBatch, ProductionPlan
 from apps.cycle.services.lifecycle import finish_cycle
@@ -285,6 +285,77 @@ class BatchRouteIntegrationTests(TestCase):
         self.cycle.refresh_from_db()
         self.assertEqual(self.cycle.state, Cycle.State.FINISHED)
         self.assertEqual(self.cycle.finish_date, date.today())
+
+    def test_finishing_cycle_bulk_deletes_scheduled_events_with_summary_audit(self):
+        from apps.feeding.models import FeedingEvent
+
+        unit = Unit.objects.create(symbol="g", name="Gramo")
+        plan = self.cycle.feeding_plans.first()
+        if plan is None:
+            from apps.feeding.models import FeedingPlan, FeedingSchedule
+            from apps.products.models import Product, TypeProduct
+
+            product_type = TypeProduct.objects.create(name="Alimento test")
+            product = Product.objects.create(
+                farm=self.farm,
+                type_product=product_type,
+                name="Alimento test",
+                unit=unit,
+            )
+            schedule = FeedingSchedule.objects.create(
+                farm=self.farm,
+                product=product,
+                specie=self.specie,
+                name="Plan test",
+                type=FeedingSchedule.Stage.FATTING,
+                aceptable_min_weight_g=1,
+                aceptable_max_weight_g=100,
+                feed_form=FeedingSchedule.FeedForm.PELLET,
+                pellet_size_mm=1,
+                feeding_rate_percentage=1,
+                times_per_day=1,
+                gap_between_times_per_day=0,
+                gap_between_completed_day=0,
+                expected_fca=1,
+                expected_daily_gain_g=1,
+            )
+            plan = FeedingPlan.objects.create(
+                farm=self.farm,
+                cycle=self.cycle,
+                feeding_schedule=schedule,
+                start_date=date.today(),
+                end_date=date.today(),
+            )
+
+        FeedingEvent.objects.bulk_create(
+            [
+                FeedingEvent(
+                    farm=self.farm,
+                    cycle=self.cycle,
+                    feeding_plan=plan,
+                    date=date.today(),
+                    scheduled_time=f"00:0{index}:00",
+                    ration_number=index + 1,
+                    planned_quantity=1,
+                    planned_unit=unit,
+                    status=FeedingEvent.Status.SCHEDULED,
+                )
+                for index in range(5)
+            ]
+        )
+
+        finish_cycle(self.cycle, date.today())
+
+        self.assertFalse(
+            FeedingEvent.objects.filter(cycle=self.cycle).exists()
+        )
+        summary = AuditLog.objects.filter(
+            farm_id=self.farm.pk,
+            type_source="FeedingEvent",
+            source_id=self.cycle.pk,
+            description__contains="Se eliminaron 5 eventos",
+        )
+        self.assertEqual(summary.count(), 1)
 
     def test_cycle_batch_cannot_be_updated_or_unlinked(self):
         relation = CyclePondBatch.objects.get(cycle=self.cycle)
